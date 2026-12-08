@@ -13,9 +13,9 @@ class ViewController: UIViewController {
         tv.layer.borderColor = UIColor.gray.cgColor
         tv.layer.borderWidth = 1
         tv.layer.cornerRadius = 8
-      //  tv.text = "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8"
+        tv.text = "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8"
         
-        tv.text = "http://devimages.apple.com/iphone/samples/bipbop/bipbopall.m3u8"
+       // tv.text = "http://devimages.apple.com/iphone/samples/bipbop/bipbopall.m3u8"
         return tv
     }()
 
