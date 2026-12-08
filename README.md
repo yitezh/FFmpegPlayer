@@ -1,4 +1,4 @@
-# FFmpegDemo
+# FFmpegPlayer
 
 演示 FFmpeg 在 iOS 项目中的集成与使用，包含三种不同的视频播放方案。
 
