@@ -11,6 +11,93 @@ private let kMaxPacketQueueSize = 300
 private let kAudioChannels = 2
 private let kAudioSampleRate = 44100.0
 
+/// 由 Playback.condition 保护。入队时接管 packet，出队时交给解码器释放。
+private final class PacketRing {
+    typealias Packet = UnsafeMutablePointer<AVPacket>
+    private var slots = [Packet?](repeating: nil, count: kMaxPacketQueueSize)
+    private var durations = [Double](repeating: 0, count: kMaxPacketQueueSize)
+    private var head = 0
+    private(set) var count = 0
+    private(set) var seconds = 0.0
+    private(set) var bytes = 0
+    var isEmpty: Bool { count == 0 }
+    var full: Bool { count == slots.count || bytes >= 32 * 1024 * 1024 || seconds >= 10 }
+
+    func append(_ packet: Packet, duration: Double) {
+        precondition(count < slots.count)
+        let index = (head + count) % slots.count
+        slots[index] = packet
+        durations[index] = duration
+        seconds += duration
+        bytes += Int(packet.pointee.size)
+        count += 1
+    }
+
+    func pop() -> Packet? {
+        guard let packet = slots[head] else { return nil }
+        slots[head] = nil
+        count -= 1
+        seconds = count == 0 ? 0 : max(0, seconds - durations[head])
+        bytes -= Int(packet.pointee.size)
+        head = (head + 1) % slots.count
+        return packet
+    }
+
+    deinit {
+        for i in slots.indices where slots[i] != nil { av_packet_free(&slots[i]) }
+    }
+}
+
+/// 立体声 S16。按连续时间段记录 PTS，避免把时间戳跳变两侧的 PCM 放进同一输出块。
+private final class PCMBuffer {
+    private let capacity: Int
+    private let storage: UnsafeMutablePointer<UInt8>
+
+    init(capacity: Int = 256 * 1024) {
+        precondition(capacity > 0 && capacity % 4 == 0)
+        self.capacity = capacity
+        storage = .allocate(capacity: capacity)
+    }
+
+    private var head = 0
+    private var spans: [(pts: Double, bytes: Int)] = []
+    private(set) var count = 0
+    var remaining: Int { capacity - count }
+    var isEmpty: Bool { count == 0 }
+
+    func append(_ source: UnsafePointer<UInt8>, bytes: Int, pts: Double) {
+        precondition(bytes > 0 && bytes <= remaining && bytes % 4 == 0)
+        let tail = (head + count) % capacity
+        let first = min(bytes, capacity - tail)
+        storage.advanced(by: tail).update(from: source, count: first)
+        if bytes > first { storage.update(from: source.advanced(by: first), count: bytes - first) }
+        if let last = spans.last, abs(last.pts + Double(last.bytes / 4) / kAudioSampleRate - pts) < 0.0001 {
+            spans[spans.count - 1].bytes += bytes
+        } else {
+            spans.append((pts, bytes))
+        }
+        count += bytes
+    }
+
+    func read(into destination: UnsafeMutablePointer<UInt8>, limit: Int) -> (Int, Double)? {
+        guard let span = spans.first else { return nil }
+        let bytes = min(limit, span.bytes)
+        let first = min(bytes, capacity - head)
+        destination.update(from: storage.advanced(by: head), count: first)
+        if bytes > first { destination.advanced(by: first).update(from: storage, count: bytes - first) }
+        head = (head + bytes) % capacity
+        count -= bytes
+        if bytes == span.bytes { spans.removeFirst() }
+        else {
+            spans[0].bytes -= bytes
+            spans[0].pts += Double(bytes / 4) / kAudioSampleRate
+        }
+        return (bytes, span.pts)
+    }
+
+    deinit { storage.deallocate() }
+}
+
 /// 每次成功跳转或重连都创建独立的时间线。包、解码线程、音频输出和主线程送显
 /// 共用同一个对象标识。旧时间线退出前，demux 不会释放流或重用解码器。
 private final class Playback {
@@ -28,11 +115,26 @@ private final class Playback {
     var videoEnded = false
     var audioEnded = false
     var audioDecoded = false
+    var pendingFrames = 0
     var videoPTS: Double?
-    var videoPackets: [UnsafeMutablePointer<AVPacket>] = []
-    var audioPackets: [UnsafeMutablePointer<AVPacket>] = []
-    var pcm = Data()
-    var pcmPTS: Double?
+    var wakeAudio: (() -> Void)?
+    let videoPackets = PacketRing()
+    let audioPackets = PacketRing()
+    let pcm = PCMBuffer()
+    private var didStart = false
+
+    // 首播、跳转和再次缓冲使用不同的时间水位。任一队列触顶必须放行消费者。
+    func updateBuffering() {
+        guard buffering else { return }
+        let goal = didStart ? 1.5 : (target == nil ? 0.5 : 0.3)
+        if videoPackets.full || audioPackets.full || (preview && !videoPackets.isEmpty) ||
+            max(videoPackets.seconds, audioPackets.seconds) >= goal {
+            didStart = true
+            buffering = false
+            wakeAudio?()
+        }
+    }
+
     var audioPosition: Double?
     var pauseVersion = 0
     var audioUpdatedAt = 0.0
@@ -69,11 +171,11 @@ private final class Playback {
                 if !seeking && !buffering && (!paused || preview) {
                     if video ? !videoPackets.isEmpty : !audioPackets.isEmpty {
                         defer { condition.broadcast() }
-                        return video ? videoPackets.removeFirst() : audioPackets.removeFirst()
+                        return (video ? videoPackets : audioPackets).pop()
                     }
                     if eof { return nil }
                     // 视频饥饿时暂停音频，任一队列达到水位或 EOF 都能解除缓冲。
-                    if video && !preview && audioPackets.count < 90 {
+                    if video && !preview && !audioPackets.full && audioPackets.seconds < 1.5 {
                         buffering = true
                         pauseVersion += 1
                     }
@@ -84,20 +186,16 @@ private final class Playback {
         }
     }
 
-    func appendPCM(_ data: Data, pts: Double) {
+    func appendPCM(_ data: UnsafePointer<UInt8>, bytes: Int, pts: Double) {
         locked {
-            while !cancelled && !audioEnded && pcm.count >= 256 * 1024 { condition.wait() }
-            guard !cancelled && !audioEnded else { return }
-            if pcm.isEmpty { pcmPTS = pts }
-            pcm.append(data)
-            condition.broadcast()
-        }
-    }
-
-    deinit {
-        for packet in videoPackets + audioPackets {
-            var ptr: UnsafeMutablePointer<AVPacket>? = packet
-            av_packet_free(&ptr)
+            var offset = 0
+            while offset < bytes && !cancelled && !audioEnded {
+                if pcm.remaining == 0 { condition.wait(); continue }
+                let size = min(bytes - offset, pcm.remaining)
+                pcm.append(data.advanced(by: offset), bytes: size,
+                           pts: pts + Double(offset / 4) / kAudioSampleRate)
+                offset += size
+            }
         }
     }
 }
@@ -139,14 +237,20 @@ class FFmpegVTPlayerViewController: UIViewController {
     private var stopped = false
     private var paused = false
     private var pendingSeek: Double?
+    private var reading = false
+    private var interruptedRead = false
+    private var retryRequested = false
+    // 主线程统一决定按钮行为，播放意图 paused 独立于加载/失败状态。
+    private enum Action { case toggle, replay, reopen, reconnect, retrying }
+    private var action: Action = .toggle
     private var playlistTask: URLSessionDataTask?
     private var resolvedURLString: String?
     private var mediaStartSec = 0.0
+    private var pixelPool: CVPixelBufferPool?
     private var swsFormat: (Int32, Int32, Int32)?
     private var isScrubbing = false
     private var durationSec = 0.0
     private var progressTimer: Timer?
-    private var ended = false
     private var audioOutput: AudioOutput? // 只由 demux 创建和销毁
     private var hasAudio = false
 
@@ -246,18 +350,45 @@ private extension FFmpegVTPlayerViewController {
         togglePlayPause()
     }
 
+    private func showAction(_ next: Action) {
+        action = next
+        playPauseButton.isEnabled = next != .retrying
+        progressSlider.isEnabled = durationSec > 0 && next != .retrying && next != .reopen
+        let title: String
+        switch next {
+        case .toggle: title = paused ? "播放" : "暂停"
+        case .replay: title = "重播"
+        case .reopen, .reconnect: title = "重试"
+        case .retrying: title = "重连中"
+        }
+        playPauseButton.setTitle(title, for: .normal)
+    }
+
     func togglePlayPause() {
-        if ended {
+        switch action {
+        case .retrying: return
+        case .reopen:
+            showAction(.toggle)
+            startPlay()
+            return
+        case .reconnect:
+            showAction(.retrying)
+            control.lock()
+            retryRequested = true
+            control.broadcast()
+            control.unlock()
+            return
+        case .replay:
             seek(to: 0)
-            ended = false
-            if !paused { playPauseButton.setTitle("暂停", for: .normal); return }
+            if !paused { return }
+        case .toggle: break
         }
         control.lock()
         paused.toggle()
         let nowPaused = paused
         current?.lockedPause(nowPaused)
         control.unlock()
-        playPauseButton.setTitle(nowPaused ? "播放" : "暂停", for: .normal)
+        showAction(.toggle)
     }
 }
 
@@ -301,7 +432,6 @@ private extension FFmpegVTPlayerViewController {
     }
 
     /// 定时刷新进度条和当前时间（拖动中不覆盖用户拖动的位置）
-
     func progressTick() {
         guard !isScrubbing else { return }
         control.lock()
@@ -311,15 +441,14 @@ private extension FFmpegVTPlayerViewController {
         guard !pending, let session else { return }
         let (pos, finished, frozen, failed) = session.locked {
             (session.position,
-             session.videoEnded && session.audioEnded, session.seeking, session.readFailed)
+             session.videoEnded && session.pendingFrames == 0 && session.audioEnded, session.seeking, session.readFailed)
         }
         guard !frozen else { return }
         let position = finished && !failed && durationSec > 0 ? durationSec : max(0, pos - session.start)
         progressSlider.value = Float(position)
         currentTimeLabel.text = Self.timeString(position)
-        if finished && !ended {
-            ended = true
-            playPauseButton.setTitle("重播", for: .normal)
+        if finished && action == .toggle {
+            showAction(failed || durationSec <= 0 ? .reconnect : .replay)
         }
     }
 
@@ -357,13 +486,12 @@ private extension FFmpegVTPlayerViewController {
 
     func seek(to seconds: Double) {
         guard durationSec > 0 else { return }
-        ended = false
+        showAction(.toggle)
         control.lock()
         pendingSeek = min(max(seconds, 0), durationSec)
         current?.lockedSeek(true)
         control.broadcast()
         control.unlock()
-        playPauseButton.setTitle(paused ? "播放" : "暂停", for: .normal)
     }
 }
 
@@ -373,6 +501,7 @@ private extension Playback {
             paused = value
             if !paused { preview = false }
             pauseVersion += 1
+            wakeAudio?()
             condition.broadcast()
         }
     }
@@ -381,6 +510,7 @@ private extension Playback {
         locked {
             seeking = value
             pauseVersion += 1
+            wakeAudio?()
             condition.broadcast()
         }
     }
@@ -413,7 +543,13 @@ private extension FFmpegVTPlayerViewController {
                 avformat_close_input(&formatCtx)
                 avformat_network_deinit()
             }
-            guard openInput(url), !stopping else { return }
+            guard openInput(url), !stopping else {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, !self.stopping else { return }
+                    self.showAction(.reopen)
+                }
+                return
+            }
             demuxLoop()
         }
     }
@@ -457,6 +593,7 @@ private extension FFmpegVTPlayerViewController {
         if hwDeviceCtx != nil { av_buffer_unref(&self.hwDeviceCtx) }
 
         swsFormat = nil
+        pixelPool = nil
     }
 
     func startTimeline(target: Double?) -> Playback {
@@ -513,6 +650,7 @@ private final class AudioOutput {
     private let size: UInt32 = 8192
     private var bufferCount = 0
     private var drainedAt: TimeInterval?
+    private var idle = false
 
     init(_ session: Playback) { self.session = session }
 
@@ -539,7 +677,12 @@ private final class AudioOutput {
             bufferCount = available.count
             guard bufferCount > 0 else { return false }
             let timer = DispatchSource.makeTimerSource(queue: queue)
-            timer.schedule(deadline: .now(), repeating: .milliseconds(10))
+            session.locked {
+                session.wakeAudio = { [weak self] in
+                    self?.queue.async { [weak self] in self?.pump() }
+                }
+            }
+            timer.schedule(deadline: .now(), repeating: .milliseconds(10), leeway: .milliseconds(1))
             timer.setEventHandler { [weak self] in self?.pump() }
             self.timer = timer
             timer.resume()
@@ -552,6 +695,12 @@ private final class AudioOutput {
         let frozen = session.locked {
             session.cancelled || session.paused || session.seeking || session.buffering
         }
+        if idle != frozen {
+            idle = frozen
+            if idle { timer?.schedule(deadline: .distantFuture) }
+            else { timer?.schedule(deadline: .now() + .milliseconds(10),
+                                   repeating: .milliseconds(10), leeway: .milliseconds(1)) }
+        }
         if frozen {
             if running { AudioQueuePause(aq); running = false }
             return
@@ -559,15 +708,11 @@ private final class AudioOutput {
 
         while let buffer = available.last {
             let chunk: (Int, Double)? = session.locked {
-                let count = min(Int(size), session.pcm.count)
-                guard count > 0, let pts = session.pcmPTS, !session.cancelled,
-                      !session.seeking, !session.paused else { return nil }
-                session.pcm.copyBytes(to: buffer.pointee.mAudioData.assumingMemoryBound(to: UInt8.self),
-                                      count: count)
-                session.pcm.removeFirst(count)
-                session.pcmPTS = pts + Double(count / 4) / rate
-                session.condition.broadcast()
-                return (count, pts)
+                guard !session.cancelled, !session.seeking, !session.paused,
+                      !session.buffering, !session.pcm.isEmpty else { return nil }
+                let destination = buffer.pointee.mAudioData.assumingMemoryBound(to: UInt8.self)
+                defer { session.condition.broadcast() }
+                return session.pcm.read(into: destination, limit: Int(size))
             }
             guard let (count, pts) = chunk else { break }
             buffer.pointee.mAudioDataByteSize = UInt32(count)
@@ -648,6 +793,10 @@ private final class AudioOutput {
 private extension FFmpegVTPlayerViewController {
 
     func openInput(_ url: String) -> Bool {
+        videoStream = nil
+        audioStream = nil
+        videoStreamIndex = -1
+        audioStreamIndex = -1
         let actualURL = resolveHLSVariantURL(url) ?? url
         guard !stopping else { return false }
         resolvedURLString = actualURL   // 重连时直接复用，避免再次拉 master playlist
@@ -709,8 +858,10 @@ private extension FFmpegVTPlayerViewController {
         }
 
         // ---- 音频解码器初始化 ----
-        if let as_ = audioStream, !setupAudioDecoder(as_) {
-            return false
+        if let stream = audioStream, !setupAudioDecoder(stream) {
+            avcodec_free_context(&audioCodecCtx)
+            guard codecCtx != nil else { return false }
+            print("[VT] 音频解码不可用，继续播放视频")
         }
 
         return true
@@ -796,7 +947,15 @@ private extension FFmpegVTPlayerViewController {
                 guard let opaque else { return 0 }
                 let vc = Unmanaged<FFmpegVTPlayerViewController>.fromOpaque(opaque).takeUnretainedValue()
 
-                return vc.stopping ? 1 : 0
+                vc.control.lock()
+                defer { vc.control.unlock() }
+                if vc.stopped { return 1 }
+                // 只中断读包。不能让尚未处理的请求中断 av_seek_frame 或重新打开输入。
+                if vc.reading && vc.pendingSeek != nil {
+                    vc.interruptedRead = true
+                    return 1
+                }
+                return 0
             },
             opaque: Unmanaged.passUnretained(self).toOpaque()
         )
@@ -892,28 +1051,60 @@ private extension FFmpegVTPlayerViewController {
         guard let pkt = packet else { return }
         defer { av_packet_free(&packet) }
         var held = false
+        var needsReopen = false
         var failures = 0
         while !stopping {
             control.lock()
-            while !stopped && pendingSeek == nil && session.locked({ session.eof }) {
+            while !stopped && !retryRequested && pendingSeek == nil && session.locked({ session.eof }) {
                 control.wait()
             }
+            let retry = retryRequested
+            retryRequested = false
             let request = pendingSeek
-            pendingSeek = nil
+            if !retry { pendingSeek = nil }
             control.unlock()
             guard !stopping, let fmt = formatCtx else { break }
-            if let request {
-                let target = mediaStartSec + request
-                let status = av_seek_frame(fmt, -1, Int64(target * Double(AV_TIME_BASE)),
-                                           AVSEEK_FLAG_BACKWARD)
-                guard status >= 0 else {
-                    print("Seek failed: \(status)")
-                    control.lock()
-                    if pendingSeek == nil { session.lockedSeek(false) }
-                    control.unlock()
-                    continue
+            if retry {
+                if let replacement = reconnectInput(session) {
+                    session = replacement
+                    failures = 0
+                    needsReopen = false
                 }
-                print("[VT] seek -> \(request)s")
+                let failed = session.locked { session.readFailed }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, !self.stopping else { return }
+                    self.showAction(failed ? .reconnect : .toggle)
+                }
+                continue
+            }
+            if let initial = request {
+                // 中断过的 AVIO 可能保留错误状态。优先用新输入定位，失败再尝试原输入。
+                if needsReopen {
+                    needsReopen = false
+                    if let replacement = reconnectInput(session, seekTo: initial) {
+                        session = replacement
+                        failures = 0
+                        av_packet_unref(pkt)
+                        held = false
+                        continue
+                    }
+                }
+                var destination = mediaStartSec + initial
+                var landed: Double?
+                while !stopping {
+                    let result = av_seek_frame(fmt, -1, Int64(destination * Double(AV_TIME_BASE)),
+                                               AVSEEK_FLAG_BACKWARD)
+                    if result >= 0 { landed = destination }
+                    else { print("[VT] Seek failed: \(result)") }
+                    control.lock()
+                    let newer = pendingSeek
+                    pendingSeek = nil
+                    if newer == nil && landed == nil { session.lockedSeek(false) }
+                    control.unlock()
+                    guard let newer else { break }
+                    destination = mediaStartSec + newer
+                }
+                guard let landed, !stopping else { continue }
                 finishTimeline()
                 av_packet_unref(pkt)
                 held = false
@@ -924,12 +1115,21 @@ private extension FFmpegVTPlayerViewController {
                     swr_free(&swrCtx)
                     setupSwrContext(ctx)
                 }
-                session = startTimeline(target: target)
+                session = startTimeline(target: landed)
                 continue
             }
 
             if !held {
+                control.lock()
+                reading = true
+                interruptedRead = false
+                control.unlock()
                 let result = av_read_frame(fmt, pkt)
+                control.lock()
+                reading = false
+                needsReopen = interruptedRead && result < 0
+                control.unlock()
+                if needsReopen { continue }
                 if result < 0 {
                     guard !stopping else { break }
                     if result != ffmpegEOFError && failures < 7 {
@@ -951,6 +1151,7 @@ private extension FFmpegVTPlayerViewController {
                         session.readFailed = result != ffmpegEOFError
                         session.eof = true
                         session.buffering = false
+                        session.wakeAudio?()
                         session.condition.broadcast()
                     }
                     continue
@@ -962,8 +1163,8 @@ private extension FFmpegVTPlayerViewController {
             let audio = hasAudio && pkt.pointee.stream_index == audioStreamIndex
             if video || audio {
                 session.condition.lock()
-                while !session.cancelled && !session.seeking &&
-                        (video ? session.videoPackets.count : session.audioPackets.count) >= kMaxPacketQueueSize {
+                let packets = video ? session.videoPackets : session.audioPackets
+                while !session.cancelled && !session.seeking && packets.full {
                     session.condition.wait()
                 }
                 // 保留尚未入队的包，跳转失败时继续使用。
@@ -972,13 +1173,13 @@ private extension FFmpegVTPlayerViewController {
                     continue
                 }
                 if let clone = av_packet_clone(pkt) {
-                    if video { session.videoPackets.append(clone) }
-                    else { session.audioPackets.append(clone) }
-                }
-                // 任一队列达到水位就放行，避免音频背压和视频预缓冲互相等待。
-                if session.videoPackets.count >= 60 || session.audioPackets.count >= 90 ||
-                    (session.preview && video) || (videoStream == nil && audio) {
-                    session.buffering = false
+                    let stream = video ? videoStream : audioStream
+                    let timeBase = stream.map { av_q2d($0.pointee.time_base) } ?? 0
+                    let duration = Double(pkt.pointee.duration) * timeBase
+                    let fps = stream.map { av_q2d($0.pointee.avg_frame_rate) } ?? 0
+                    let fallback = video ? (fps > 0 && fps.isFinite ? 1 / fps : 1 / 30.0) : 0.02
+                    packets.append(clone, duration: duration > 0 && duration.isFinite ? duration : fallback)
+                    session.updateBuffering()
                 }
                 session.condition.broadcast()
                 session.condition.unlock()
@@ -988,7 +1189,7 @@ private extension FFmpegVTPlayerViewController {
         }
     }
 
-    func reconnectInput(_ session: Playback) -> Playback? {
+    func reconnectInput(_ session: Playback, seekTo: Double? = nil) -> Playback? {
         guard let playURL = resolvedURLString else { return nil }
         var newCtx: UnsafeMutablePointer<AVFormatContext>? = avformat_alloc_context()
         guard let fmt = newCtx else { return nil }
@@ -1031,11 +1232,11 @@ private extension FFmpegVTPlayerViewController {
 
         let start = newFmt.pointee.start_time == Int64.min ? 0 :
             Double(newFmt.pointee.start_time) / Double(AV_TIME_BASE)
-        let resume = session.locked {
+        let resume = seekTo ?? session.locked {
             max(0, session.position - session.start)
         }
         var target: Double?
-        if newFmt.pointee.duration > 0 {
+        if seekTo != nil || newFmt.pointee.duration > 0 {
             guard av_seek_frame(newFmt, -1, Int64((start + resume) * Double(AV_TIME_BASE)),
                                 AVSEEK_FLAG_BACKWARD) >= 0 else {
                 avformat_close_input(&newCtx)
@@ -1060,7 +1261,11 @@ private extension FFmpegVTPlayerViewController {
         if let stream = audioStream, !setupAudioDecoder(stream) {
             avcodec_free_context(&audioCodecCtx)
         }
-        return startTimeline(target: target)
+        let next = startTimeline(target: target)
+        if codecCtx == nil && !hasAudio {
+            next.locked { next.readFailed = true; next.eof = true }
+        }
+        return next
     }
 }
 
@@ -1076,12 +1281,28 @@ private extension FFmpegVTPlayerViewController {
             var packet = session.next(video: video)
             defer { av_packet_free(&packet) }
             if session.locked({ session.cancelled }) { return }
-            if avcodec_send_packet(context, packet) >= 0 {
-                while avcodec_receive_frame(context, frm) == 0 {
+            // EAGAIN 表示当前包尚未被接收。先排出帧，再重送同一个包。
+            while true {
+                let sent = avcodec_send_packet(context, packet)
+                if sent < 0 && sent != -EAGAIN {
+                    if sent != ffmpegEOFError { print("[VT] send packet failed: \(sent)") }
+                    break
+                }
+                var received = false
+                while true {
+                    let result = avcodec_receive_frame(context, frm)
+                    if result != 0 {
+                        if result != -EAGAIN && result != ffmpegEOFError {
+                            print("[VT] receive frame failed: \(result)")
+                        }
+                        break
+                    }
+                    received = true
                     if session.locked({ session.cancelled }) { return }
                     consume(frm)
                     av_frame_unref(frm)
                 }
+                if sent != -EAGAIN || !received { break }
             }
             if packet == nil { return }
         }
@@ -1091,6 +1312,7 @@ private extension FFmpegVTPlayerViewController {
         guard let ctx = codecCtx else { return }
         var clock = VideoClock()
         var estimatedPTS: Double?
+        var format: CMVideoFormatDescription?
         decode(session, video: true, context: ctx) { frm in
             let timestamp = frm.pointee.best_effort_timestamp
             let pts = timestamp == Int64.min ? (estimatedPTS ?? session.target ?? session.start)
@@ -1099,7 +1321,7 @@ private extension FFmpegVTPlayerViewController {
             estimatedPTS = pts + (duration > 0 && duration < 1 ? duration : 1.0 / 30)
             // 后退查找只定位关键帧。先解码到目标时间，避免把前一组画面当成预览。
             if let target = session.target, pts + 0.001 < target { return }
-            guard clock.wait(for: pts, session: session) else { return }
+            guard clock.wait(for: pts, session: session, duration: duration) else { return }
             let pixelBuffer: CVPixelBuffer?
             if frm.pointee.format == AV_PIX_FMT_VIDEOTOOLBOX.rawValue {
                 guard let ptr = frm.pointee.data.3 else { return }
@@ -1108,24 +1330,21 @@ private extension FFmpegVTPlayerViewController {
                 pixelBuffer = softDecodeToPixelBuffer(frame: frm)
             }
             guard let pixelBuffer else { return }
-            let preview = session.locked {
-                let preview = session.preview
-                session.preview = false
-                return preview
-            }
             enqueueSampleBuffer(pixelBuffer: pixelBuffer, presentationTime: CMTime(seconds: pts, preferredTimescale: 600),
-                                session: session, preview: preview)
+                                session: session, format: &format)
         }
         session.locked { session.videoEnded = true }
     }
 
     func enqueueSampleBuffer(pixelBuffer: CVPixelBuffer, presentationTime: CMTime,
-                             session: Playback, preview: Bool) {
-        var formatDesc: CMVideoFormatDescription?
-        CMVideoFormatDescriptionCreateForImageBuffer(
-            allocator: kCFAllocatorDefault, imageBuffer: pixelBuffer, formatDescriptionOut: &formatDesc)
-        guard let desc = formatDesc else { return }
-
+                             session: Playback, format: inout CMVideoFormatDescription?) {
+        if format.map({ CMVideoFormatDescriptionMatchesImageBuffer($0, imageBuffer: pixelBuffer) }) != true {
+            format = nil
+            guard CMVideoFormatDescriptionCreateForImageBuffer(
+                allocator: kCFAllocatorDefault, imageBuffer: pixelBuffer, formatDescriptionOut: &format
+            ) == noErr else { return }
+        }
+        guard let desc = format else { return }
         var timing = CMSampleTimingInfo(duration: .invalid,
                                         presentationTimeStamp: presentationTime,
                                         decodeTimeStamp: .invalid)
@@ -1135,19 +1354,47 @@ private extension FFmpegVTPlayerViewController {
             makeDataReadyCallback: nil, refcon: nil, formatDescription: desc,
             sampleTiming: &timing, sampleBufferOut: &sampleBuffer)
 
-        if let sb = sampleBuffer {
-
-            DispatchQueue.main.async { [weak self] in
-                guard let self, session.locked({
-                    !session.cancelled && !session.seeking && (!session.paused || preview)
-                }) else { return }
-                let renderer = self.displayLayer.sampleBufferRenderer
-                if renderer.status == .failed || renderer.requiresFlushToResumeDecoding {
-                    renderer.flush()
+        guard let sb = sampleBuffer else { return }
+        let preview = session.locked { session.preview }
+        let submit: () -> Bool = { [weak self] in
+            guard let self, session.locked({
+                !session.cancelled && !session.seeking && (!session.paused || session.preview)
+            }) else { return false }
+            let renderer = self.displayLayer.sampleBufferRenderer
+            if renderer.status == .failed || renderer.requiresFlushToResumeDecoding {
+                renderer.flush()
+            }
+            guard renderer.isReadyForMoreMediaData else { return false }
+            renderer.enqueue(sb)
+            session.locked {
+                session.videoPTS = presentationTime.seconds
+                if preview { session.preview = false }
+            }
+            return true
+        }
+        if preview {
+            // 仅在视频解码队列等待预览提交，主线程从不等待解码器。
+            // 同一帧短暂重试，超时后保留预览请求，允许后续帧继续尝试。
+            for _ in 0..<20 {
+                if DispatchQueue.main.sync(execute: submit) { return }
+                let retry = session.locked {
+                    guard !session.cancelled, !session.seeking, session.preview else { return false }
+                    _ = session.condition.wait(until: Date(timeIntervalSinceNow: 0.016))
+                    return true
                 }
-                guard renderer.isReadyForMoreMediaData else { return }
-                renderer.enqueue(sb)
-                session.locked { session.videoPTS = presentationTime.seconds }
+                if !retry { return }
+            }
+        } else {
+            // 主线程繁忙时限制在途帧数，避免大量 PixelBuffer 被异步闭包持有。
+            let accepted = session.locked {
+                guard !session.cancelled, !session.seeking, session.pendingFrames < 3 else { return false }
+                session.pendingFrames += 1
+                return true
+            }
+            guard accepted else { return }
+            DispatchQueue.main.async {
+                defer { session.locked { session.pendingFrames -= 1 } }
+                _ = submit()
             }
         }
     }
@@ -1163,6 +1410,7 @@ private extension FFmpegVTPlayerViewController {
             swsCtx = sws_getContext(value.width, value.height, AVPixelFormat(rawValue: value.format),
                                     value.width, value.height, AV_PIX_FMT_NV12, SWS_BILINEAR, nil, nil, nil)
             swsFormat = swsCtx == nil ? nil : key
+            pixelPool = nil
         }
         guard let sws = swsCtx else { return nil }
         let srcData: [UnsafePointer<UInt8>?] = [
@@ -1174,10 +1422,18 @@ private extension FFmpegVTPlayerViewController {
         let srcLine: [Int32] = [frame.pointee.linesize.0, frame.pointee.linesize.1,
                                  frame.pointee.linesize.2, frame.pointee.linesize.3]
 
-        let attrs = [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary
+        if pixelPool == nil {
+            let attrs: [CFString: Any] = [
+                kCVPixelBufferWidthKey: w, kCVPixelBufferHeightKey: h,
+                kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                kCVPixelBufferIOSurfacePropertiesKey: [:]
+            ]
+            guard CVPixelBufferPoolCreate(nil, nil, attrs as CFDictionary, &pixelPool) == kCVReturnSuccess
+                else { return nil }
+        }
         var pb: CVPixelBuffer?
-        guard CVPixelBufferCreate(kCFAllocatorDefault, w, h, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
-                                  attrs, &pb) == kCVReturnSuccess, let pb,
+        guard let pixelPool,
+              CVPixelBufferPoolCreatePixelBuffer(nil, pixelPool, &pb) == kCVReturnSuccess, let pb,
               CVPixelBufferLockBaseAddress(pb, []) == kCVReturnSuccess else { return nil }
         defer { CVPixelBufferUnlockBaseAddress(pb, []) }
         guard let y = CVPixelBufferGetBaseAddressOfPlane(pb, 0),
@@ -1193,12 +1449,18 @@ private extension FFmpegVTPlayerViewController {
         defer { session.locked { session.audioDecoded = true } }
         guard let ctx = audioCodecCtx, let swr = swrCtx else { return }
         var nextPTS: Double?
+        var buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: 8192)
+        var allocated = 8192
+        defer { buffer.deallocate() }
         func convert(_ frame: UnsafeMutablePointer<AVFrame>?) {
             let samples = frame?.pointee.nb_samples ?? 0
             let capacity = swr_get_out_samples(swr, samples)
             guard capacity > 0 else { return }
-            let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: Int(capacity) * 4)
-            defer { buffer.deallocate() }
+            if Int(capacity) * 4 > allocated {
+                buffer.deallocate()
+                allocated = Int(capacity) * 4
+                buffer = .allocate(capacity: allocated)
+            }
             var output: UnsafeMutablePointer<UInt8>? = buffer
             let input = frame.flatMap { UnsafeMutableRawPointer($0.pointee.extended_data) }?
                 .assumingMemoryBound(to: UnsafePointer<UInt8>?.self)
@@ -1208,7 +1470,7 @@ private extension FFmpegVTPlayerViewController {
             nextPTS = pts + Double(count) / kAudioSampleRate
             let skip = Int(min(Double(count), max(0, ((session.target ?? pts) - pts) * kAudioSampleRate).rounded()))
             guard skip < count else { return }
-            session.appendPCM(Data(bytes: buffer.advanced(by: skip * 4), count: (Int(count) - skip) * 4),
+            session.appendPCM(buffer.advanced(by: skip * 4), bytes: (Int(count) - skip) * 4,
                               pts: pts + Double(skip) / kAudioSampleRate)
         }
         decode(session, video: false, context: ctx) { frame in
@@ -1230,7 +1492,7 @@ private struct VideoClock {
     private var lastAudio: Double?
     private var changedAt = 0.0
 
-    mutating func wait(for pts: Double, session: Playback) -> Bool {
+    mutating func wait(for pts: Double, session: Playback, duration: Double = 0) -> Bool {
         session.condition.lock()
         defer { session.condition.unlock() }
         while !session.cancelled {
@@ -1255,7 +1517,8 @@ private struct VideoClock {
                let audio = lastAudio, abs(pts - audio) < 1 {
                 delay = pts - audio
                 anchor = now - audio
-                if delay < -0.08 { return false }
+                let tolerance = duration > 0 ? min(0.12, max(0.04, duration * 2)) : 0.08
+                if delay < -tolerance { return false }
             } else if !session.audioEnded && lastAudio == nil && now - changedAt < 0.15 {
                 delay = 0.01
             } else {
